@@ -25,8 +25,9 @@ import java.util.regex.Pattern;
  *   <li>If the request declares tools, it answers with a {@code fetchRecords} tool call until the
  *       number of tool results after the last user message reaches the requested count, then it
  *       returns the final answer.</li>
- *   <li>The requested count comes from a {@code [demo:tool-calls=N]} directive in the last user
- *       message, or from {@code MOCK_TOOL_CALLS} when there is none.</li>
+ *   <li>The requested count comes from a {@code [demo:tool-calls=N]} directive in the current user
+ *       message (the last directive anywhere in the request body), or from {@code MOCK_TOOL_CALLS}
+ *       when there is none. See the note in {@code handleChat} on why the whole body is searched.</li>
  *   <li>{@code usage.prompt_tokens} is derived from the request size (4 bytes per token), so token
  *       counts grow with the payload the way a real model's do.</li>
  * </ul>
@@ -36,6 +37,7 @@ import java.util.regex.Pattern;
  */
 public final class MockLlmServer {
 
+    private static final String DIRECTIVE_PREFIX = "[demo:tool-calls=";
     private static final Pattern DIRECTIVE = Pattern.compile("\\[demo:tool-calls=(\\d+)]");
     private static final String USER_ROLE = "\"role\":\"user\"";
     private static final String TOOL_ROLE = "\"role\":\"tool\"";
@@ -93,10 +95,32 @@ public final class MockLlmServer {
         int lastUser = Math.max(0, body.lastIndexOf(USER_ROLE));
         String tail = body.substring(lastUser);
 
+        // Where to look for the directive matters, and the obvious choice is wrong.
+        //
+        // Spring AI serialises a message with "content" BEFORE "role":
+        //     {"content":"hello [demo:tool-calls=3]","role":"user"}
+        // so the directive sits in front of the "role":"user" marker. Searching only the text after
+        // that marker (the `tail` below) never finds it: wanted silently falls back to
+        // defaultToolCalls (0), the mock answers every request with the final answer, and the
+        // agent makes one LLM call per turn with no tool results. Nothing fails visibly; the demo
+        // just loses the tool loop that drives its heap growth (symptom: 1 request per /api/chat
+        // and ~8 KB retained per turn instead of 4 requests and ~128 KB).
+        //
+        // So search the whole body for the LAST directive. History messages may carry earlier
+        // directives, but the current user message is always the last one in the request.
+        // Do not assume a JSON key order here; it can change between Spring AI versions.
+        //
+        // `tail` is still used for counting tool results: tool messages always come after the
+        // current user message, whatever the key order inside each message.
+        //
+        // Regression test: AgentIntegrationTest#toolLoopMakesOneLlmCallPerToolPlusTheFinalAnswer.
         int wanted = defaultToolCalls;
-        Matcher directive = DIRECTIVE.matcher(tail);
-        if (directive.find()) {
-            wanted = Integer.parseInt(directive.group(1));
+        int directiveAt = body.lastIndexOf(DIRECTIVE_PREFIX);
+        if (directiveAt >= 0) {
+            Matcher directive = DIRECTIVE.matcher(body);
+            if (directive.find(directiveAt)) {
+                wanted = Integer.parseInt(directive.group(1));
+            }
         }
         int done = countOccurrences(tail, TOOL_ROLE);
         boolean toolsAvailable = body.contains("\"tools\"");
