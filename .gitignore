@@ -32,3 +32,6 @@ Thumbs.db
 
 # Spring Boot DevTools restart file
 .spring-boot-devtools.properties
+
+# Heap dumps written on OutOfMemoryError
+dumps/

@@ -1,64 +1,63 @@
 #!/usr/bin/env bash
-# run-bad.sh — Start the agent-gc-demo in BAD mode.
+# run-bad.sh — Start the agent-gc-demo with the BASELINE (naive) configuration.
 #
-# BAD mode deliberately uses:
-#   - G1GC: will trigger stop-the-world Full GC pauses under heap pressure
-#   - Small heap (512m): to make GC pressure visible faster during the demo
-#   - -XX:+PreserveFramePointer: required for accurate async-profiler stack unwinding
-#   - Unbounded InMemoryChatMemory (configured in BadAgentService.java)
-#   - Synchronized token budget (BadTokenBudgetManager.java — 5ms sleep in lock)
+# The application starts with unbounded session history, no session eviction, uncapped tool
+# results and a synchronized token budget (see src/main/resources/application.yml). The fix is
+# NOT a restart: apply it to the running JVM with ./scripts/apply-fix.sh.
 #
-# Expected demo progression (with 20 k6 VUs, 8 turns each):
-#   0-30s:   Normal operation, latency ~600ms
-#   30-60s:  Heap fills, first GC pauses, latency p99 starts climbing
-#   60-90s:  Mixed GC cannot keep up, Full GC triggers (~1800ms pause)
-#   90s+:    GC cascade — latency 5000-28000ms, errors begin, Grafana alarms red
+# JVM: G1, -Xms512m -Xmx512m. A small heap makes pressure visible quickly. Fixed size avoids
+# heap-resize noise and keeps the "max" line in Grafana flat.
 #
-# Watch the GC log:
-#   tail -f gc-logs/gc-bad.log | grep -E "Pause|Full"
+# Optional environment variables:
+#   GC=zgc               use Generational ZGC instead of G1 (epilogue only; it does not fix a leak)
+#   TRACING_SAMPLING=1.0 sample every trace (default 0.1)
+#   TOMCAT_MAX_THREADS=30 shrink the request thread pool (thread-starvation variant)
+#   LLM_BASE_URL=...     mock LLM endpoint (default http://localhost:8089)
 #
-# Open Grafana: http://localhost:3000 (admin/admin)
-# Open Jaeger:  http://localhost:16686
+# GC log:     gc-logs/gc-g1.log (or gc-zgc.log), relative to the directory you run this from
+# Heap dumps: dumps/ (written on OutOfMemoryError)
+#
+# Run from the project root:  ./scripts/run-bad.sh
 
 set -euo pipefail
 
-JAR=$(ls target/agent-gc-demo-*.jar 2>/dev/null | head -1)
+JAR=$(ls target/agent-gc-demo-*.jar 2>/dev/null | head -1 || true)
 if [[ -z "$JAR" ]]; then
-  echo "ERROR: No JAR found in target/. Build the project first:"
+  echo "ERROR: No JAR found in target/. Run this from the project root after building:"
   echo "  mvn clean package -DskipTests"
   exit 1
 fi
 
-echo "╔══════════════════════════════════════════════════════╗"
-echo "║  Starting agent-gc-demo in BAD mode                 ║"
-echo "║  G1GC | -Xmx512m | synchronized lock | full history ║"
-echo "╚══════════════════════════════════════════════════════╝"
-echo ""
-echo "  Grafana:    http://localhost:3000  (admin/admin)"
+GC=${GC:-g1}
+case "$GC" in
+  g1)  GC_FLAGS="-XX:+UseG1GC -XX:G1HeapRegionSize=1m" ;;
+  zgc) GC_FLAGS="-XX:+UseZGC -XX:+ZGenerational" ;;
+  *)   echo "ERROR: GC must be g1 or zgc (got '$GC')"; exit 1 ;;
+esac
+GC_LOG="gc-logs/gc-${GC}.log"
+
+echo "=== agent-gc-demo | baseline config | GC=$GC | -Xmx512m ==="
+echo "  App:        http://localhost:8080   (settings: GET /api/settings, stats: GET /api/stats)"
+echo "  Grafana:    http://localhost:3000"
 echo "  Jaeger:     http://localhost:16686"
 echo "  Prometheus: http://localhost:9090"
-echo "  App:        http://localhost:8080"
-echo ""
-echo "  Bad chat:   curl -X POST http://localhost:8080/api/bad/chat \\"
-echo "              -H 'Content-Type: application/json' \\"
-echo "              -d '{\"sessionId\":\"test\",\"message\":\"Hello\"}'"
-echo ""
-echo "  Load test:  k6 run load-test/agent-load-test.js"
+echo "  GC log:     $GC_LOG"
+echo "  Load:       k6 run load-test/agent-load-test.js"
+echo "  Fix:        ./scripts/apply-fix.sh"
 echo ""
 
-mkdir -p gc-logs flamegraphs
+mkdir -p gc-logs flamegraphs dumps
 
+# shellcheck disable=SC2086
 exec java \
-  -Xms256m \
+  -Xms512m \
   -Xmx512m \
-  -XX:+UseG1GC \
-  -XX:G1HeapRegionSize=1m \
-  -XX:InitiatingHeapOccupancyPercent=45 \
+  $GC_FLAGS \
   -XX:+PreserveFramePointer \
-  -XX:+PrintFlagsFinal \
+  -XX:+HeapDumpOnOutOfMemoryError \
+  -XX:HeapDumpPath=dumps \
   -Djdk.tracePinnedThreads=full \
-  -Xlog:gc*,safepoint:file=gc-logs/gc-bad.log:time,uptime,level,tags:filecount=3,filesize=10m \
+  -Xlog:gc*,safepoint:file="$GC_LOG":time,uptime,level,tags:filecount=5,filesize=50m \
   -Xlog:gc*:stdout:time,uptime,level,tags \
-  -Dspring.profiles.active=bad \
-  -DLLM_BASE_URL=http://localhost:8089 \
+  -DLLM_BASE_URL="${LLM_BASE_URL:-http://localhost:8089}" \
   -jar "$JAR"

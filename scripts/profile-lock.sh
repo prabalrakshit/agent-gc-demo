@@ -43,7 +43,7 @@ PID=$(jps -l 2>/dev/null | grep "agent-gc-demo" | awk '{print $1}' | head -1)
 
 if [[ -z "$PID" ]]; then
   echo "ERROR: No agent-gc-demo process found."
-  echo "Start the app first: ./scripts/run-bad.sh  OR  ./scripts/run-good.sh"
+  echo "Start the app first: ./scripts/run-bad.sh"
   exit 1
 fi
 

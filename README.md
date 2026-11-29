@@ -1,756 +1,251 @@
-# Agent GC Demo — The Hidden JVM Tax of AI Agents
+# Agent GC Demo
 
-> Demo project for **JavaFest 2026**: "GC Pauses, Token Spikes, and Thread Starvation — What Your Java AI Agent Isn't Telling You"
+Demo for the JavaFest 2026 session on how an AI agent changes JVM behaviour. A Spring AI tool-calling agent talks to a mock LLM. The same running JVM can be switched between a **baseline** (naive) configuration and a **tuned** one with one HTTP call, so a single load test and a single Grafana timeline show the problem and the fix.
 
-This project deliberately implements two patterns side-by-side so you can watch the failure happen in real time, diagnose it with production-grade tooling, and then apply the fix.
+> **Status of the numbers in this document:** they are estimates derived from reading the code, not measurements. Do a rehearsal run and calibrate (see [Calibrating](#calibrating-for-your-machine)).
 
-## What This Demonstrates
+## What the demo shows
 
-| | BAD Mode | GOOD Mode |
+| | Baseline | Tuned |
 |---|---|---|
-| Conversation history sent to LLM | Unbounded (grows forever with turns) | Bounded (last 6 messages only) |
-| Context window per request | O(n²) — grows with number of turns | O(1) — constant regardless of turns |
-| Token budget locking | `synchronized` method + 5ms sleep | `AtomicLong` CAS — no locking |
-| GC collector | G1GC (`-Xmx512m`) | ZGC Generational (`-Xmx512m`) |
-| Expected outcome under 20 VU load | GC cascades → thread starvation → errors | Stable ~600ms latency, zero errors |
-| Flamegraph signature | Wide BLOCKED bands, GC thread noise | Thin or absent BLOCKED bands |
-| OTel `gen_ai.usage.input_tokens` | Climbing every turn | Constant after warm-up |
+| History kept and re-sent to the LLM | Unbounded (`memory-mode: unbounded`) | Last 6 messages (`window`) |
+| Tool results | Full size, stored in the session history | Capped at 8 KB (`max-tool-result-kb: 8`) |
+| Idle sessions | Never evicted (`session-ttl-seconds: 0`) | Evicted after the TTL |
+| Shared token budget | `synchronized`, monitor held 5 ms per update | `AtomicLong`, lock-free |
+| JVM | G1, `-Xms512m -Xmx512m` | **Same JVM, same flags** |
 
----
+The fix is applied to the running process, so only the application behaviour changes between the two phases. The GC is deliberately **not** changed: a collector cannot reclaim data the application still references.
+
+## How the agent behaves
+
+- `POST /api/chat` with `{"sessionId": "...", "message": "..."}` runs one user turn.
+- One turn is **4 LLM round trips**: 3 `fetchRecords` tool calls (the mock asks for them) plus the final answer.
+- Each tool result is `tool-result-kb` (default 40 KB) of JSON. In baseline it is also appended to the session history, so about 128 KB is retained per turn and about 1 MB per 8-turn session.
+- The request body is re-serialised on every round trip and grows with the history. `demo.llm.request.bytes` records its size. At turn 8 it is about 1 MB.
+- The mock derives `usage.prompt_tokens` as `bodyBytes / 4`. At turn 8 that is about 250K tokens, more than a real model's context window. A real model would reject it; say so when presenting.
+- Mock latency is a fixed 500 ms regardless of payload size, so a healthy turn takes about 2 s and any extra latency comes from the JVM, not the "LLM".
 
 ## Prerequisites
 
-### Java 21
-```bash
-# SDKMAN (recommended — easy switching)
-sdk install java 21.0.4-tem
-sdk use java 21.0.4-tem
-java -version  # must show 21
-
-# Homebrew (macOS)
-brew install openjdk@21
-```
-
-ZGC Generational requires Java 21+. G1GC is available since Java 7.
-
-### Maven 3.9+
-```bash
-# SDKMAN
-sdk install maven 3.9.8
-
-# Homebrew
-brew install maven
-
-mvn -version
-```
-
-### Docker Desktop
-Required to run WireMock, Jaeger, Prometheus, and Grafana.
+- Java 21 (ZGC Generational requires 21+; `-XX:+ZGenerational` is only needed on 21-22)
+- Maven 3.9+
+- Docker with Compose
+- [k6](https://k6.io/docs/get-started/installation/)
+- Linux or macOS for async-profiler (it does not run on Windows). The `.sh` scripts need bash.
 
 ```bash
-# macOS
-brew install --cask docker
-
-# Linux
-sudo apt-get install docker-compose-plugin
-```
-
-Start Docker Desktop and verify:
-```bash
-docker --version
-docker compose version
-```
-
-### k6 (load testing)
-```bash
-# macOS
-brew install k6
-
-# Linux
-sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
-  --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
-echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
-  | sudo tee /etc/apt/sources.list.d/k6.list
-sudo apt-get update && sudo apt-get install k6
-
-k6 version
-```
-
-### async-profiler (flamegraphs)
-Installed via the included script — no manual download needed:
-```bash
-./scripts/download-profiler.sh
-./profiler/asprof --version
-```
-
-**Linux requirement:** async-profiler needs access to `perf_events`:
-```bash
+./scripts/download-profiler.sh && ./profiler/asprof --version
+# Linux: allow perf events
 sudo sysctl kernel.perf_event_paranoid=1
-# Or run profiling scripts with sudo
 ```
 
----
-
-## Architecture
+## Components
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Demo Components                           │
-│                                                                   │
-│  ┌───────────────┐                                               │
-│  │  k6 Load Test │                                               │
-│  │  20 VUs       │                                               │
-│  │  8 turns/sess │                                               │
-│  └───────┬───────┘                                               │
-│          │ POST /api/{bad|good}/chat                             │
-│          ▼                                                        │
-│  ┌─────────────────────────────────────────────────────┐        │
-│  │        Spring AI Agent Service  :8080               │        │
-│  │                                                      │        │
-│  │  BadAgentService    ←→  InMemoryChatMemory (full)   │        │
-│  │  GoodAgentService   ←→  InMemoryChatMemory (bounded)│        │
-│  │                                                      │        │
-│  │  ChatClient → MessageChatMemoryAdvisor               │        │
-│  │            → ObservationRegistry (Micrometer)        │        │
-│  └────────┬──────────────┬──────────────────────────────┘        │
-│           │              │                                        │
-│           │ POST         │ Metrics                               │
-│           │ /v1/chat/    │ /actuator/prometheus                  │
-│           │ completions  │                                        │
-│           ▼              ▼                                        │
-│  ┌──────────────┐  ┌────────────┐                               │
-│  │  WireMock    │  │ Prometheus │ ──scrape every 5s             │
-│  │  :8089       │  │  :9090     │                               │
-│  │  (mocks      │  └─────┬──────┘                               │
-│  │  OpenAI API) │        │                                        │
-│  └──────────────┘        ▼                                        │
-│                    ┌───────────┐                                  │
-│  OTLP traces ────▶ │  Jaeger   │     ┌─────────┐               │
-│  (HTTP :4318)      │  :16686   │     │ Grafana │               │
-│                    └───────────┘     │  :3000  │               │
-│                                      └─────────┘               │
-│                                          ▲                        │
-│                                          │ queries Prometheus     │
-│                                          │ links traces → Jaeger  │
-└─────────────────────────────────────────────────────────────────┘
-
-Flamegraph toolchain (runs alongside the app):
-  async-profiler → ./flamegraphs/*.html (open in browser)
+k6 ──POST /api/chat──▶ Spring AI agent :8080 ──POST /v1/chat/completions──▶ mock LLM :8089 (docker)
+                          │  ├─ /actuator/prometheus ◀── Prometheus :9090 (2s scrape) ◀── Grafana :3000
+                          │  └─ OTLP traces (:4318) ──▶ Jaeger :16686
+                          └─ runtime settings: /api/settings, /api/stats
 ```
 
----
+The app runs on the host so a profiler can attach to it and GC logs land next to the project. Prometheus reaches it through `host.docker.internal`.
 
-## Quick Start (5 commands)
+## Quick start
 
 ```bash
-# 1. Start infrastructure (Jaeger, Prometheus, Grafana, WireMock)
-docker compose up -d
-
-# 2. Build
+docker compose up -d                 # mock-llm, Jaeger, Prometheus, Grafana
 mvn clean package -DskipTests
-
-# 3. Make scripts executable (first time only)
-chmod +x scripts/*.sh
-
-# 4. Start in BAD mode (in a separate terminal — keep it running)
-./scripts/run-bad.sh
-
-# 5. Run load test (in another terminal)
-k6 run load-test/agent-load-test.js
+chmod +x scripts/*.sh                # first time only
+./scripts/run-bad.sh                 # terminal 2: starts the app, baseline config
+k6 run load-test/agent-load-test.js  # terminal 3
 ```
 
-Open Grafana: http://localhost:3000 (admin/admin)
-Open Jaeger: http://localhost:16686
+Run the scripts from the project root: GC logs, dumps and flamegraphs are written to relative paths (`gc-logs/`, `dumps/`, `flamegraphs/`).
 
-Watch the heap climb, GC pauses spike, and latency degrade — then follow the step-by-step guide below to diagnose and fix it.
+Check the baseline before starting load:
+
+```bash
+curl -s localhost:8080/api/settings   # memoryMode UNBOUNDED, budgetMode SYNCHRONIZED, maxToolResultKb 0
+curl -s localhost:8080/api/stats      # activeSessions, retainedChars, tokensConsumed
+```
+
+## Runtime settings
+
+All settings can be changed without a restart (`DemoSettings`, ranges are validated and return 400 when out of range).
+
+```bash
+curl -X PUT localhost:8080/api/settings -H 'Content-Type: application/json' -d '{"toolResultKb":100}'
+curl -X POST localhost:8080/api/settings/preset/baseline
+curl -X POST localhost:8080/api/settings/preset/tuned
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `memoryMode` | `UNBOUNDED` | `UNBOUNDED` or `WINDOW` |
+| `windowMessages` | 6 | Messages kept in `WINDOW` mode. Tool results count as messages, so 6 is about one turn |
+| `sessionTtlSeconds` | 0 | Evict sessions idle longer than this; 0 disables |
+| `budgetMode` | `SYNCHRONIZED` | `SYNCHRONIZED` or `ATOMIC` |
+| `budgetHoldMillis` | 5 | Time the synchronized budget holds its monitor per update |
+| `toolCalls` | 3 | Tool calls the mock requests per turn |
+| `toolResultKb` | 40 | Size of each tool result |
+| `maxToolResultKb` | 0 | Cap for a tool result; 0 = no cap |
+| `retainToolResults` | true | Append tool results to the session history |
+| `unicodeContent` | false | Put a character above U+00FF in tool results, so strings use 2 bytes per char |
+| `mockDirectives` | true | Append `[demo:tool-calls=N]` for the bundled mock; set false with a real LLM |
+
+The presets do not reset `toolResultKb`, and neither preset clears existing sessions.
 
 ---
 
-## Step-by-Step Demo Guide
+## Demo script
 
-### Part 1: Trigger the Problem (BAD mode)
+### Act 1: trigger the problem
 
-#### Setup
+1. Make the failure fast enough for a live demo (about 2.7 MB/s retained at 20 VUs, estimated):
 
-```bash
-# Terminal 1: Infrastructure
-docker compose up -d
-docker compose ps  # all services should be healthy
+   ```bash
+   curl -X PUT localhost:8080/api/settings -H 'Content-Type: application/json' -d '{"toolResultKb":100}'
+   ```
 
-# Terminal 2: Build
-mvn clean package -DskipTests
+   With the defaults (40 KB) growth is about 1 MB/s, which is too slow to reach an OOM in a few minutes on a 512 MB heap.
+2. Start load for long enough to cover the fix too: `DURATION=8m k6 run load-test/agent-load-test.js`
+3. In other terminals:
 
-# Terminal 3: App (BAD mode)
-./scripts/run-bad.sh
-# Wait for "Started AgentDemoApplication" in the log
-# Verify: curl http://localhost:8080/actuator/health
+   ```bash
+   watch -n2 'curl -s localhost:8080/api/stats'
+   tail -f gc-logs/gc-g1.log | grep -E "Pause|To-space|Humongous"
+   ```
 
-# Terminal 4: Load test
-k6 run load-test/agent-load-test.js
-```
+   `retainedChars` and `activeSessions` only go up. That is the leak: k6 starts a new session each iteration and nothing evicts the old ones.
 
-#### What to Watch in Grafana
+**Strings to look for, roughly in order**
 
-Open http://localhost:3000 → Dashboard: "Agent GC Demo — JVM Tax of AI Agents"
+1. `Pause Young (Concurrent Start) (G1 Humongous Allocation)`. Request bodies over 512 KB are humongous with 1 MB regions.
+2. `Pause Young ... To-space exhausted` (evacuation failure).
+3. `Pause Full (G1 Compaction Pause) 5xxM->4xxM(512M) NNNNms`. Note how little it frees: the data is live.
+4. `java.lang.OutOfMemoryError: Java heap space`. `AgentController` only catches `Exception`, so Tomcat logs `Servlet.service() ... threw exception [Handler dispatch failed: java.lang.OutOfMemoryError: Java heap space]` and the client gets a 500. A heap dump lands in `dumps/`.
+5. k6: `FAIL vu=... status=500` and `request timeout` lines once a turn exceeds 35 s.
 
-**Panel: JVM Heap Used**
-- 0-30s: Steady climb as conversation history accumulates in each session
-- 30-60s: Accelerating climb — Old gen objects cannot be reclaimed (they're all live)
-- 60-90s: Heap at 85-90% of 512m → G1 triggers concurrent marking → Mixed GC
-- 90s+: Mixed GC cannot reclaim fast enough → **Full GC triggers**
+G1 has no "GC overhead limit exceeded" error (that is Parallel GC only).
 
-**Panel: GC Pause Duration (rate)**
-- First Full GC: ~1800ms spike. Not a blip — 1.8 seconds where your app serves zero requests.
-- Subsequent Full GCs: every 30-45s as heap refills
+**Grafana** (dashboard "Agent GC Demo", http://localhost:3000)
 
-**Panel: HTTP Request Latency (p99)**
-- 0-30s: Stable ~600ms (WireMock fixedDelay)
-- 30-60s: p99 starts climbing (GC pauses adding to tail latency)
-- 90s+: p99 = 5000-28000ms. k6 `latency under 30s` check starts failing.
+| Panel | Expected |
+|---|---|
+| Heap used | Climbs toward the max line; the post-GC floor rises |
+| GC pause rate / count | Frequent, then multi-second Full GCs |
+| p99 latency | About 2 s, then climbing to tens of seconds |
+| Request rate | Dips during Full GCs |
+| 5xx rate | Appears near OOM |
 
-**Panel: HTTP Error Rate (5xx)**
-- 90s+: Errors appear as Spring's HTTP thread pool fills with threads waiting to resume after GC pause. Some requests timeout before the JVM resumes.
+A Full GC longer than the 2 s scrape timeout shows up as a gap in Grafana.
 
-#### Watch the GC Log
+Panels worth adding, because they show the cause rather than the symptom: `demo_sessions_retained_chars`, `demo_sessions_active`, `demo_llm_request_bytes_max`, `jvm_gc_live_data_size_bytes`, `rate(jvm_gc_memory_allocated_bytes_total[30s])`, `jvm_gc_pause_seconds_max`.
 
-In a separate terminal (while load test runs):
-```bash
-tail -f gc-logs/gc-bad.log | grep -E "Pause|Full|GC\("
-```
+### Act 2: traces in Jaeger
 
-You will see:
-```
-[92.341s][info][gc] GC(142) Pause Full (G1 Compaction Pause) 487M->201M(512M) 1843.221ms
-```
+Service `agent-gc-demo` at http://localhost:16686. Only 10% of requests are traced by default; set `TRACING_SAMPLING=1.0` when starting the app to trace everything. Use the Min Duration filter (e.g. 5s) to find slow traces.
 
-This is the **Full GC** event. Break it down:
-- `487M->201M(512M)`: heap went from 487MB used to 201MB used (512MB max)
-- `1843.221ms`: **1.84 seconds of stop-the-world pause**
-- During this 1.84s: k6 receives no responses, HTTP connections time out, errors are logged
+A healthy trace has one `POST /api/chat` server span, a chat-client span, 4 sequential chat spans of about 500 ms each, 3 tool spans and the HTTP client spans. Look at `gen_ai.usage.input_tokens` on the chat spans: it steps up across the 4 calls within a turn and again across turns. (Exact span and attribute names depend on the Spring AI version; check them in the UI.)
 
-#### Watch the App Log
+What traces cannot show: the server span is much longer than the sum of its children. That gap is GC pauses and lock waits, and a trace cannot attribute it.
+
+### Act 3: profile it
 
 ```bash
-# In the app terminal, look for these lines:
-[BAD] HIGH HISTORY SIZE: sessionId=session-bad-3-0 historySize=14 — token cost is O(n²)!
+./scripts/profile-wall.sh 60        # wall-clock: where threads spend time, including blocked
+./scripts/profile-lock.sh 60        # monitor contention
+./profiler/asprof -d 60 -e alloc -f flamegraphs/alloc.html $(jps -l | grep agent-gc-demo | cut -d' ' -f1)
 ```
 
-The historySize climbing is the diagnostic signal: 2 → 4 → 6 → 8 → 10 → 12 → 14 → 16.
-Each increment means 2 more full LLM responses (~8000 chars each) are included in the next request.
+At 20 VUs the lock band is thin: the budget monitor is held 5 ms four times per turn, about 19% utilisation. See [Variants](#variants) to make it dominant. Allocation shows JSON serialisation and array copying proportional to history size.
 
-**Token math:**
-- Turn 1: ~500 input tokens (user question only)
-- Turn 8: ~500 + (7 × 2048 response tokens) = ~14,836 input tokens
-- 20 sessions × 14,836 tokens = 296,720 tokens being processed simultaneously
-- Each turn allocates: 14,836 tokens × ~4 bytes/token = ~57KB of String data per session
-
----
-
-### Part 2: Capture the OTel Trace
-
-While the load test is running (or after a cascade), open Jaeger to correlate traces with the GC events.
-
-#### Step 1: Open Jaeger UI
-
-Navigate to: http://localhost:16686
-
-- **Service**: `agent-gc-demo-BAD` (set by `application-bad.yml`)
-- Click **Find Traces**
-- Sort by **Most Recent** or **Longest First**
-- Look for traces with red (ERROR) status or duration > 5000ms
-
-#### Step 2: Read the gen_ai.* Attributes
-
-Click on a slow or failed trace. Expand the `POST /api/bad/chat` span. In the **Tags** section:
-
-```
-gen_ai.system             = openai
-gen_ai.request.model      = gpt-4o
-gen_ai.usage.input_tokens = 14836      ← this grows every turn! (the O(n²) signal)
-gen_ai.usage.output_tokens = 2048
-gen_ai.operation.name     = chat
-http.request.method       = POST
-http.response.status_code = 200
-```
-
-**The `gen_ai.usage.input_tokens` value is the smoking gun.** In the first turn of a session it will be ~500. By turn 8 it will be ~14,000-16,000. This is visible in OTel traces because `spring-ai-opentelemetry` automatically instruments ChatClient calls and records token usage in the span.
-
-#### Step 3: See What OTel CANNOT Tell You
-
-The trace correctly shows:
-```
-AgentController.badChat     18,432ms  ERROR
-  └── ChatClient.call       18,200ms  ERROR (timeout)
-        └── HTTP POST /v1/chat/completions   (never received response)
-```
-
-But OTel cannot show:
-- That a **G1 Full GC pause ran for 1.84s** DURING the ChatClient.call span
-- That **19 other threads** were BLOCKED on `BadTokenBudgetManager.consume()` simultaneously
-- That the LLM HTTP connection timed out because the **JVM was completely paused**
-- The JVM-level cause is invisible to the distributed trace
-
-This is precisely why you need the flamegraph — OTel shows the WHAT (slow span, error), the flamegraph shows the WHY (GC pause, lock contention).
-
-#### Step 4: PromQL to Visualize Token Growth
-
-In Grafana → Explore → Prometheus, run:
-```promql
-# Input token rate (growing in bad mode, constant in good mode)
-rate(gen_ai_client_token_usage_total{token_type="input"}[30s])
-
-# Compare input vs output token rates
-rate(gen_ai_client_token_usage_total[30s])
-```
-
-In bad mode: the input token rate climbs steadily as history grows.
-In good mode: the input token rate stabilizes after the first few turns.
-
----
-
-### Part 3: Capture the eBPF Flamegraph
-
-async-profiler uses Linux perf_events (eBPF on modern kernels) to collect stack traces from the running JVM without requiring code instrumentation.
-
-#### Step 1: Ensure async-profiler is Installed
+### Act 4: apply the fix, live
 
 ```bash
-./scripts/download-profiler.sh
-./profiler/asprof --version
-# Expected: Async-profiler 3.0 ...
+./scripts/apply-fix.sh
 ```
 
-**Linux permission setup (if needed):**
-```bash
-# Temporary (reverts on reboot):
-sudo sysctl kernel.perf_event_paranoid=1
+This applies the `tuned` preset and lowers the session TTL to 15 s. Without the lower TTL, sessions that already leaked are only freed after 120 s idle, and `WINDOW` mode only trims sessions that are touched again.
 
-# Persistent:
-echo 'kernel.perf_event_paranoid=1' | sudo tee -a /etc/sysctl.conf
-sudo sysctl -p
+Expected on the same timeline:
 
-# Alternative: run profiler as root
-sudo ./profiler/asprof -d 60 -e wall -f flamegraphs/wall.html $(jps | grep agent-gc-demo | cut -d' ' -f1)
-```
+- `retainedChars` and `activeSessions` fall within about 20 s.
+- `demo_llm_request_bytes_max` drops from 1-2 MB to tens of KB.
+- Used heap falls after the next G1 marking and mixed GCs (used heap lags the live set).
+- Pauses return to milliseconds, p99 returns to about 2 s, 5xx stops, and input tokens stay flat in Jaeger.
+- A new lock profile no longer shows the budget monitor.
 
-**macOS:** Works without root (uses JVMTI sampling, not perf_events).
+Caveats to state honestly: a window of 6 messages is roughly one turn, because tool results count as messages. The realistic fix is summarising history and not retaining raw tool results.
 
-**Docker/container:** Add to container flags:
-```
---cap-add SYS_ADMIN
-# or (newer kernels):
---cap-add PERF_EVENT
-```
+### Variants
 
-#### Step 2: Start Load Test and Profiler Together
+| Goal | How |
+|---|---|
+| Lock contention dominates | `budgetHoldMillis` = 50, window mode with a TTL so the heap stays healthy |
+| Request-thread starvation | `TOMCAT_MAX_THREADS=30 ./scripts/run-bad.sh`, then `VUS=60 k6 run ...` |
+| Compact strings vs UTF-16 | `unicodeContent` = true doubles retained memory per character |
+| ZGC epilogue | `GC=zgc ./scripts/run-bad.sh` with the baseline config. It will still stall and OOM, which is the point; check that `jvm_gc_pause_seconds` is populated under ZGC |
+| Virtual threads | `SPRING_THREADS_VIRTUAL_ENABLED=true`. On JDK 21-23 a virtual thread blocked in `synchronized` pins its carrier (`-Djdk.tracePinnedThreads=full`); JDK 24+ (JEP 491) no longer pins, but the monitor contention remains |
 
-```bash
-# Terminal 1: App already running (./scripts/run-bad.sh)
+### Calibrating for your machine
 
-# Terminal 2: k6 load test
-k6 run load-test/agent-load-test.js &
+Time to failure is roughly `(heap max - baseline heap) / retained growth`. Baseline heap for Spring Boot plus Spring AI is on the order of 100-150 MB. Run the load once, watch `retainedChars` rate in `/api/stats`, and adjust `toolResultKb`, `VUS` or `-Xmx` until the failure arrives at the point in your talk you want. Keep a recorded run or screenshots as a fallback; OOM timing on a shared laptop is not deterministic.
 
-# Terminal 3: Wait 30s for load to build, then profile (60 second window)
-sleep 30 && ./scripts/profile-wall.sh 60
-```
-
-The 60-second window captures the system during the GC cascade — the most dramatic flamegraph.
-
-#### Step 3: Read the Wall-Clock Flamegraph
-
-Open the generated HTML file in your browser (`flamegraphs/wall-YYYYMMDD-HHMMSS.html`).
-
-**How to read wall-clock flamegraphs:**
-
-The X-axis represents time (or in aggregate mode: cumulative sample count, proportional to time). The Y-axis is the call stack depth. Wider frames = more time spent.
-
-**1. The BLOCKED Band (most important in bad mode)**
-
-Look for a wide, flat colored band near the middle or bottom of many stacks, labeled with something like:
-```
-sun.misc.Unsafe.park
-  └── java.util.concurrent.locks.LockSupport.park
-        └── java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject.await
-              └── ... OR ...
-        └── com.example.agentdemo.budget.BadTokenBudgetManager.consume  ← THIS
-```
-
-In bad mode with 20 VUs: this band will span 30-50% of the total flamegraph width. Each pixel of width represents a thread-sample where that thread was blocked. **Width = time threads spent waiting for `BadTokenBudgetManager`'s lock.**
-
-**2. GC Thread Activity**
-
-Look for frames rooted in `VM Thread` or labeled:
-```
-G1 concurrent mark
-G1 concurrent cleanup
-G1 young collection
-```
-
-Wide GC thread frames mean the JVM is spending significant time on GC work. During a Full GC, you will see ALL application threads showing a safepoint wait:
-```
-java.lang.Thread.sleep  (or any other blocking call)
-  └── [safepoint]   ← JVM paused this thread here
-```
-
-**3. Normal Request Handling**
-
-Healthy request stacks look like:
-```
-org.apache.tomcat.util.net.NioEndpoint$Poller.run
-  └── org.springframework.web.servlet.DispatcherServlet.doDispatch
-        └── AgentController.badChat
-              └── BadAgentService.chat
-                    └── ChatClient.call
-                          └── HTTP client (waiting for WireMock response)
-```
-
-These are RUNNABLE threads actively waiting on network I/O (normal, expected).
-
-**4. Thread State Color Key (in async-profiler HTML output)**
-
-- **Green/Teal**: Runnable (on CPU or in system call)
-- **Orange/Red**: Blocked (waiting for monitor)
-- **Yellow**: In native code
-- **Purple**: Waiting (parked in thread pool)
-
-#### Step 4: Capture the Allocation Flamegraph
+## k6 options
 
 ```bash
-./scripts/profile-alloc.sh 60
+k6 run load-test/agent-load-test.js                   # 20 VUs, 20 s ramp + 8 min, 8 turns per session
+VUS=60 DURATION=4m k6 run load-test/agent-load-test.js
+k6 run -e RUN_ID=rehearsal1 load-test/agent-load-test.js
 ```
 
-Open the allocation flamegraph. The width represents **bytes allocated** (not time).
+`RUN_ID` keeps session IDs unique per run. Without it, two runs against the same JVM would share session IDs. Environment: `BASE_URL`, `TURNS`, `VUS`, `DURATION`, `RUN_ID`. Thresholds: `http_req_failed rate<0.01` and `agent_latency p(95)<3000`; both fail during the meltdown and pass after the fix.
 
-Look for:
-```
-com.fasterxml.jackson.databind.ObjectMapper.readValue
-  └── ... (Jackson internals)
-        └── java.lang.String.<init>      ← the LLM response strings
-              └── byte[]                 ← underlying byte arrays
-```
+## Mock LLM
 
-In bad mode: the `String` and `byte[]` frames will be proportional to the accumulated history size (growing each turn).
+`src/main/java/com/example/agentdemo/mock/MockLlmServer.java` is a JDK-only OpenAI-compatible endpoint, run by Docker Compose in its own container so its allocations stay out of the app's GC logs. It can also run standalone: `java src/main/java/com/example/agentdemo/mock/MockLlmServer.java`.
 
-In good mode: same allocation pattern but **constant** across turns (bounded context).
-
-#### Step 5: Capture the Lock Flamegraph
-
-```bash
-./scripts/profile-lock.sh 60
-```
-
-In bad mode, `BadTokenBudgetManager.consume()` will appear as a very wide frame.
-In good mode, it will be completely absent (AtomicLong uses no monitor).
-
-```
-BAD mode lock flamegraph:
-  BadTokenBudgetManager.consume   [============================================] 78%
-  other locks                     [====] 8%
-
-GOOD mode lock flamegraph:
-  (minimal, only framework locks) [====] 4%
-```
-
-#### Step 6: Correlate OTel Traces with the Flamegraph
-
-For time-correlated analysis, capture a JFR recording:
-```bash
-PID=$(jps | grep agent-gc-demo | cut -d' ' -f1)
-./profiler/asprof -d 60 -e wall -o jfr -f flamegraphs/recording.jfr "$PID"
-```
-
-Open `flamegraphs/recording.jfr` in **Java Mission Control** (JMC):
-```bash
-# macOS (install via brew)
-brew install --cask jmc
-
-# Linux (download from Oracle or AdoptOpenJDK)
-jmc -open flamegraphs/recording.jfr
-```
-
-In JMC's JFR Analyzer:
-1. Open the **Thread** section to see thread state over time
-2. Find the timestamp of a GC pause from the GC log (e.g., `[92.341s]`)
-3. In the JFR timeline, navigate to JVM start + 92s
-4. Observe: all application threads show BLOCKED state during that window
-5. Compare thread state before (normal), during (all blocked), and after (backlog draining)
-
----
-
-### Part 4: Apply the Fix
-
-#### Step 1: Stop the Bad Mode App
-
-`Ctrl+C` in the terminal running `run-bad.sh`
-
-#### Step 2: Start Good Mode
-
-```bash
-./scripts/run-good.sh
-```
-
-This starts the app with:
-- `-XX:+UseZGC -XX:+ZGenerational`: Concurrent GC, sub-millisecond pauses
-- Same `-Xmx512m`: identical heap budget — ZGC handles it without cascades
-- Spring profile `good`: activates `application-good.yml` (name: `agent-gc-demo-GOOD`)
-- `GoodAgentService`: bounded retrieve window (6 messages)
-- `GoodTokenBudgetManager`: AtomicLong, no locking
-
-#### Step 3: Run Same Load Test
-
-```bash
-k6 run -e MODE=good load-test/agent-load-test.js
-```
-
-Note: The k6 scenario in the config file runs `badAgent` which routes to `/api/bad/chat`. When `MODE=good` is set, `badAgent()` uses `/api/good/chat` (controlled by the `endpoint` variable in the script). This lets you compare the exact same load pattern against the good implementation.
-
-#### Step 4: Observe the Difference in Grafana
-
-| Metric | BAD mode | GOOD mode |
-|--------|----------|-----------|
-| Heap Used | Climbs to 90%+ | Plateaus at 40-50% |
-| GC Pause (rate) | Spikes 0.05-0.2 s/s | Near zero |
-| p99 Latency | 5000-28000ms | Stable 600-800ms |
-| Error Rate | 5-30% | 0% |
-| Live Threads | Climbs to 150+ | Stable ~30 |
-
-#### Step 5: Capture Good Mode Flamegraphs and Compare
-
-```bash
-# Profile good mode (same duration as bad mode profile)
-./scripts/profile-wall.sh 60
-./scripts/profile-lock.sh 60
-```
-
-Compare side-by-side:
-- **Wall-clock**: BLOCKED band absent (no lock contention) or very thin
-- **Lock**: BadTokenBudgetManager absent (AtomicLong not a monitor)
-- **Allocation**: Same pattern but same size every turn (bounded context)
-
----
-
-### Part 5: GC Log Analysis (Advanced)
-
-After running both modes, compare the GC logs directly.
-
-#### Bad Mode Log Analysis
-
-```bash
-# Count Full GC events
-grep -c "Pause Full" gc-logs/gc-bad.log
-
-# Show all Full GC events with duration
-grep "Pause Full" gc-logs/gc-bad.log
-
-# Show the longest pause
-grep "Pause Full" gc-logs/gc-bad.log | sort -t'(' -k3 -n | tail -5
-
-# Show total GC time (sum of all pause durations)
-grep "Pause" gc-logs/gc-bad.log | grep -oE '[0-9]+\.[0-9]+ms' | \
-  awk -F'ms' '{sum += $1} END {printf "Total GC pause time: %.1fms\n", sum}'
-```
-
-Expected output from bad mode:
-```
-[92.341s][info][gc] GC(142) Pause Full (G1 Compaction Pause) 487M->201M(512M) 1843.221ms
-[134.891s][info][gc] GC(198) Pause Full (G1 Compaction Pause) 499M->198M(512M) 2104.443ms
-[176.234s][info][gc] GC(251) Pause Full (G1 Compaction Pause) 503M->195M(512M) 1967.891ms
-```
-
-Three Full GC events in 3 minutes of load testing = ~6 seconds of total stop-the-world time.
-
-#### Good Mode Log Analysis
-
-```bash
-# ZGC shows only concurrent phases and minor pauses
-grep "Pause" gc-logs/gc-good.log
-
-# Expected: only Young/Minor pauses, all <5ms
-grep -oE 'Pause [A-Za-z]+ \([A-Za-z ]+\) [0-9]+M->[0-9]+M\([0-9]+M\) [0-9.]+ms' gc-logs/gc-good.log | head -20
-```
-
-Expected output from good mode (ZGC):
-```
-[12.341s][info][gc] GC(12) Pause Young (Minor) 124M->98M(512M) 2.1ms
-[24.891s][info][gc] GC(23) Pause Young (Minor) 134M->99M(512M) 1.8ms
-[37.456s][info][gc] GC(34) Pause Young (Minor) 128M->96M(512M) 2.3ms
-```
-
-All pauses under 5ms. No Full GC. No `Compaction Pause`. ZGC's concurrent phases (shown as `[concurrent]` events in the log) run alongside the application without stopping it.
-
----
+Environment (set in `docker-compose.yml` or `docker compose` env): `MOCK_PORT` (8089), `MOCK_LATENCY_MS` (500), `MOCK_REPLY_CHARS` (8000), `MOCK_TOOL_CALLS` (0), `MOCK_REPLY_UNICODE` (false). Only the first three are passed through by the compose file. The app asks for tool calls with a `[demo:tool-calls=N]` directive in the user message.
 
 ## Troubleshooting
 
-### WireMock Not Starting
+**Grafana shows "No data"**
 
 ```bash
-docker compose logs wiremock
-
-# If port 8089 is already in use:
-# Edit docker-compose.yml, change "8089:8080" to "8090:8080"
-# Update application.yml: LLM_BASE_URL: http://localhost:8090
-
-# Verify WireMock is responding:
-curl http://localhost:8089/__admin/mappings | python3 -m json.tool
+curl -s localhost:8080/actuator/prometheus | grep jvm_memory_used_bytes | head -3
+curl -s localhost:9090/api/v1/targets          # agent-gc-demo should be "up"
 ```
 
-### async-profiler Permission Denied (Linux)
+On Linux the Prometheus container maps `host.docker.internal` through `extra_hosts` in the compose file. If the app runs on a different machine than Docker, change the target in `prometheus/prometheus.yml`.
 
-```bash
-# Check current value (2 = restricted, 1 = allowed for own processes, -1 = unrestricted)
-cat /proc/sys/kernel/perf_event_paranoid
+**k6 gets 404s or 500s**: check that the app is up (`/actuator/health`) and that you are using `/api/chat`. The old `/api/bad/chat` and `/api/good/chat` endpoints no longer exist.
 
-# Set to 1 (allows non-root profiling)
-sudo sysctl kernel.perf_event_paranoid=1
+**Mock LLM not responding**: `docker compose logs mock-llm`, `curl localhost:8089/health`. If port 8089 is taken, change the mapping in `docker-compose.yml` and set `LLM_BASE_URL`.
 
-# If you get "perf_event_open failed: Operation not permitted" even with paranoid=1:
-sudo ./profiler/asprof -d 60 -e wall -f flamegraphs/wall.html $(jps | grep agent-gc | cut -d' ' -f1)
-```
+**No traces in Jaeger**: sampling is 10% by default (`TRACING_SAMPLING`). Check that port 4318 is reachable from the app.
 
-### Grafana Shows "No Data"
+**async-profiler `perf_event_open` errors**: `sudo sysctl kernel.perf_event_paranoid=1` or run the profiler as root.
 
-```bash
-# 1. Check the app is exposing metrics:
-curl -s http://localhost:8080/actuator/prometheus | grep jvm_memory_used_bytes | head -3
+**GC log location**: `gc-logs/gc-g1.log` (or `gc-zgc.log`) relative to the directory you started `run-bad.sh` from. It rotates (5 files of 50 MB) and is overwritten on restart; copy it if you want to keep a run.
 
-# 2. Check Prometheus is scraping successfully:
-curl -s http://localhost:9090/api/v1/targets | python3 -m json.tool | grep -A5 '"health"'
+## JVM flags (`scripts/run-bad.sh`)
 
-# 3. Check Prometheus can reach the app:
-docker compose exec prometheus wget -qO- http://host.docker.internal:8080/actuator/prometheus | head -5
+| Flag | Purpose |
+|---|---|
+| `-Xms512m -Xmx512m` | Fixed small heap: pressure shows quickly and there is no resize noise |
+| `-XX:+UseG1GC -XX:G1HeapRegionSize=1m` | Default collector; 1 MB regions, so objects over 512 KB are humongous |
+| `-XX:+UseZGC -XX:+ZGenerational` | Used when `GC=zgc` |
+| `-XX:+PreserveFramePointer` | Better stack unwinding for async-profiler |
+| `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=dumps` | Keep a dump when the OOM happens |
+| `-Xlog:gc*,safepoint:file=...` and `-Xlog:gc*:stdout` | GC log to file and console |
+| `-Djdk.tracePinnedThreads=full` | Only relevant with virtual threads enabled (JDK 21-23) |
 
-# 4. On Linux, verify host.docker.internal is mapped:
-docker compose exec prometheus cat /etc/hosts | grep host.docker.internal
-# Should show: 172.17.0.1  host.docker.internal (or similar)
-```
+## Further reading
 
-### GC Cascade Not Visible (Load Too Light)
-
-```bash
-# Increase VUs to put more pressure on the heap:
-k6 run --vus 40 --duration 3m load-test/agent-load-test.js
-
-# Or force faster history accumulation with more turns:
-k6 run --vus 20 --duration 3m -e TURNS=12 load-test/agent-load-test.js
-
-# Or reduce Java heap size to trigger GC sooner:
-# Edit run-bad.sh: change -Xmx512m to -Xmx256m
-```
-
-### Jaeger Traces Missing gen_ai.* Attributes
-
-The `gen_ai.*` attributes require `spring-ai-opentelemetry` on the classpath AND the observation configuration enabled:
-
-```yaml
-# application.yml — must be present:
-spring:
-  ai:
-    chat:
-      observations:
-        include-input: true
-        include-output: true
-```
-
-Verify the attribute is being exported:
-```bash
-# In Jaeger UI, click on any span from agent-gc-demo-BAD
-# Expand "Tags" section
-# You should see: gen_ai.system, gen_ai.request.model, gen_ai.usage.*
-
-# If attributes are missing, check the startup log for:
-# "GenAI observations enabled"
-curl -s http://localhost:8080/actuator/metrics | python3 -m json.tool | grep gen_ai
-```
-
-### ZGC Not Available
-
-ZGC with Generational mode requires Java 21. Verify:
-```bash
-java -version
-# Must show: openjdk version "21..."
-
-# Test ZGC flags work:
-java -XX:+UseZGC -XX:+ZGenerational -version
-# If error: "Unrecognized VM option 'ZGenerational'" → you need Java 21+
-```
-
-### Virtual Thread Carrier Pinning
-
-If you see the following in the app log when running with `-Djdk.tracePinnedThreads=full`:
-```
-Thread[#XX,ForkJoinPool-1-worker-X,5,main]
-    com.example.agentdemo.budget.BadTokenBudgetManager.consume(BadTokenBudgetManager.java:XX) <== monitors:1
-```
-
-This means a virtual thread is pinned to its carrier while inside the `synchronized` block. In Java 21, virtual threads cannot unmount from their carrier thread while holding a monitor. This is an additional penalty of the `synchronized` pattern beyond regular thread blocking — it prevents carrier thread reuse, reducing the scalability benefit of virtual threads.
-
-The fix: `GoodTokenBudgetManager` uses `AtomicLong` which has no monitor and does not pin virtual threads.
-
----
-
-## JVM Flags Reference
-
-| Flag | Mode | Purpose |
-|------|------|---------|
-| `-XX:+UseG1GC` | BAD | G1 collector — stop-the-world Full GC under heap pressure |
-| `-XX:G1HeapRegionSize=1m` | BAD | 1MB regions — small enough that LLM response strings are NOT humongous |
-| `-XX:InitiatingHeapOccupancyPercent=45` | BAD | Trigger concurrent marking when heap is 45% full (default) |
-| `-XX:+UseZGC` | GOOD | Use Z Garbage Collector |
-| `-XX:+ZGenerational` | GOOD | Enable Generational ZGC (better throughput, still <1ms pauses) |
-| `-Xms256m` | Both | Initial heap — set to same as max to avoid resizing overhead |
-| `-Xmx512m` | Both | Max heap — small to make GC pressure visible faster |
-| `-XX:+PreserveFramePointer` | Both | **Required** for accurate async-profiler frame pointer unwinding |
-| `-Xlog:gc*,safepoint:file=...` | Both | GC logging to file for post-mortem analysis |
-| `-Xlog:gc*:stdout:...` | Both | Also print GC events to console for live monitoring |
-| `-Djdk.tracePinnedThreads=full` | Both | Log virtual thread carrier pinning events (diagnostic) |
-
----
-
-## async-profiler Quick Reference
-
-```bash
-# Find the PID of the running app
-jps | grep agent-gc-demo
-
-# Wall-clock (includes ALL thread states including BLOCKED — use this first)
-./profiler/asprof -d 60 -e wall -f flamegraphs/wall.html <PID>
-
-# CPU-only (excludes BLOCKED threads — use to find CPU hot spots only)
-./profiler/asprof -d 60 -e cpu -f flamegraphs/cpu.html <PID>
-
-# Allocation (heap object creation — source of GC pressure)
-./profiler/asprof -d 60 -e alloc -f flamegraphs/alloc.html <PID>
-
-# Lock contention (Java monitor waits — reveals synchronized bottlenecks)
-./profiler/asprof -d 60 -e lock -f flamegraphs/lock.html <PID>
-
-# JFR output (for Java Mission Control time-correlated view)
-./profiler/asprof -d 60 -e wall -o jfr -f flamegraphs/recording.jfr <PID>
-
-# Wall + allocation combined (reveals both blocking AND allocation simultaneously)
-./profiler/asprof -d 60 -e wall --alloc 512k -f flamegraphs/wall-alloc.html <PID>
-
-# Live profiling output (print top methods every 10s, don't save flamegraph)
-./profiler/asprof -d 60 -e cpu --output flat <PID>
-```
-
-**Profiling tip for the demo:** Run `profile-wall.sh 60` during the GC cascade (after ~90s of bad mode load). This captures the worst-case flamegraph showing all three problems simultaneously:
-1. Wide BLOCKED band (lock contention)
-2. GC threads visible (GC pressure)
-3. Safepoint waits (stop-the-world impact)
-
----
-
-## Credits & Further Reading
-
-- **async-profiler**: https://github.com/async-profiler/async-profiler
-  - Andrei Pangin's blog on wall-clock vs CPU profiling: https://krzysztofslusarski.github.io/2022/12/12/async-manual.html
-- **Spring AI**: https://docs.spring.io/spring-ai/reference/
-- **Spring AI Observability**: https://docs.spring.io/spring-ai/reference/observability/index.html
-- **OTel GenAI Semantic Conventions**: https://opentelemetry.io/docs/specs/semconv/gen-ai/
-- **ZGC documentation**: https://wiki.openjdk.org/display/zgc
-- **G1GC tuning guide**: https://docs.oracle.com/en/java/technologies/javase/hotspot-gc-overview.html
-- **Virtual thread pinning (JEP 444)**: https://openjdk.org/jeps/444
-- **JVM Anatomy Quarks (Aleksey Shipilev)**: https://shipilev.net/jvm/anatomy-quarks/
-- **Flamegraph methodology (Brendan Gregg)**: https://www.brendangregg.com/flamegraphs.html
+- async-profiler: https://github.com/async-profiler/async-profiler
+- Spring AI observability: https://docs.spring.io/spring-ai/reference/observability/index.html
+- OTel GenAI semantic conventions: https://opentelemetry.io/docs/specs/semconv/gen-ai/
+- JEP 444 (virtual threads) and JEP 491 (synchronize virtual threads without pinning)
+- Aleksey Shipilev, JVM Anatomy Quarks: https://shipilev.net/jvm/anatomy-quarks/
+- Brendan Gregg, flame graphs: https://www.brendangregg.com/flamegraphs.html
