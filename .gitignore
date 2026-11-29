@@ -1,0 +1,34 @@
+# Maven build output
+target/
+
+# GC logs (generated at runtime)
+gc-logs/*.log
+gc-logs/*.log.*
+
+# async-profiler flamegraphs (generated at runtime)
+flamegraphs/*.html
+flamegraphs/*.jfr
+flamegraphs/*.svg
+
+# async-profiler binary (downloaded via download-profiler.sh)
+profiler/
+
+# IDE files
+.idea/
+*.iml
+.eclipse/
+.settings/
+.classpath
+.project
+*.class
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment files (never commit secrets)
+.env
+.env.local
+
+# Spring Boot DevTools restart file
+.spring-boot-devtools.properties

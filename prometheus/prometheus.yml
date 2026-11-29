@@ -1,0 +1,12 @@
+global:
+  # Short interval: GC pauses and request bursts last well under a typical 15 s scrape window.
+  scrape_interval: 2s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # The application runs on the host; host.docker.internal resolves to it from the container.
+  - job_name: agent-gc-demo
+    metrics_path: /actuator/prometheus
+    scrape_timeout: 2s
+    static_configs:
+      - targets: ['host.docker.internal:8080']

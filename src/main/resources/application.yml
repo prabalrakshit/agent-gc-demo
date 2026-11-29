@@ -1,0 +1,67 @@
+spring:
+  application:
+    name: agent-gc-demo
+  threads:
+    virtual:
+      # Request threads: platform threads by default. Enable with SPRING_THREADS_VIRTUAL_ENABLED=true.
+      enabled: false
+  jackson:
+    mapper:
+      accept-case-insensitive-enums: true
+  http:
+    client:
+      read-timeout: 120s
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY:demo-key}
+      base-url: ${LLM_BASE_URL:http://localhost:8089}
+      chat:
+        options:
+          model: ${LLM_MODEL:gpt-4o}
+    chat:
+      observations:
+        # Prompt/completion content in spans retains every payload on the heap until it is exported.
+        log-prompt: false
+        log-completion: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING:0.1}
+  otlp:
+    tracing:
+      endpoint: ${OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max: ${TOMCAT_MAX_THREADS:200}
+
+demo:
+  # Initial values for the runtime settings; see DemoSettings and PUT /api/settings.
+  memory-mode: unbounded
+  window-messages: 6
+  session-ttl-seconds: 0
+  budget-mode: synchronized
+  budget-hold-millis: 5
+  tool-calls: 3
+  tool-result-kb: 40
+  max-tool-result-kb: 0
+  retain-tool-results: true
+  unicode-content: false
+  mock-directives: true
+
+logging:
+  level:
+    com.example.agentdemo: INFO
+  pattern:
+    console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
