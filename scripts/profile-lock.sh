@@ -40,7 +40,7 @@
 
 set -euo pipefail
 
-PROFILER="./profiler/bin/asprof"
+PROFILER="../profiler/bin/asprof"
 if [[ ! -f "$PROFILER" ]]; then
   echo "ERROR: async-profiler not found at ./profiler/asprof"
   echo "Install it with: ./scripts/download-profiler.sh"
