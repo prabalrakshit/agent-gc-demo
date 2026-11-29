@@ -45,7 +45,7 @@
     {
       "id": 1,
       "title": "JVM Heap Used",
-      "description": "BAD mode: climbs steadily as conversation history accumulates. GOOD mode: plateaus. Watch for sawtooth pattern = GC collections. Flat high line = heap pressure.",
+      "description": "Stacked bands = heap used per G1 pool, so the top of the stack is total heap. Eden is the allocation sawtooth. Old Gen growing is the leaked session history (humongous request bodies are also counted there). 'Live after GC' is the heap floor after the last old-gen collection: when it climbs toward 'Heap Max' the JVM is out of headroom and Full GCs run back to back. After the fix the Old Gen band and the live line should fall away from the ceiling.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -53,40 +53,83 @@
         "defaults": {
           "color": { "mode": "palette-classic" },
           "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 15,
-            "gradientMode": "opacity",
+            "lineWidth": 1,
+            "fillOpacity": 40,
+            "gradientMode": "none",
             "showPoints": "never",
-            "spanNulls": true
+            "spanNulls": true,
+            "stacking": { "mode": "normal", "group": "A" }
           },
           "unit": "bytes",
           "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 350000000 },
-              { "color": "red", "value": 460000000 }
+              { "color": "green", "value": null }
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "G1 Eden Space" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "G1 Survivor Space" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "G1 Old Gen" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Heap Max" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } },
+              { "id": "custom.stacking", "value": { "mode": "none", "group": "A" } },
+              { "id": "custom.fillOpacity", "value": 0 },
+              { "id": "custom.lineWidth", "value": 2 },
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 10] } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Live after GC" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } },
+              { "id": "custom.stacking", "value": { "mode": "none", "group": "A" } },
+              { "id": "custom.fillOpacity", "value": 0 },
+              { "id": "custom.lineWidth", "value": 3 }
+            ]
+          }
+        ]
       },
       "options": {
-        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull", "max"] },
         "tooltip": { "mode": "multi", "sort": "none" }
       },
       "targets": [
         {
           "expr": "jvm_memory_used_bytes{area=\"heap\", job=\"agent-gc-demo\"}",
-          "legendFormat": "Heap Used ({{id}})",
+          "legendFormat": "{{id}}",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         },
         {
-          "expr": "jvm_memory_max_bytes{area=\"heap\", job=\"agent-gc-demo\"}",
+          "expr": "max(jvm_memory_max_bytes{area=\"heap\", job=\"agent-gc-demo\"} > 0)",
           "legendFormat": "Heap Max",
           "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "prometheus" }
+        },
+        {
+          "expr": "jvm_gc_live_data_size_bytes{job=\"agent-gc-demo\"}",
+          "legendFormat": "Live after GC",
+          "refId": "C",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
       ]
