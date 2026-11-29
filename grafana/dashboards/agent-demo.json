@@ -262,7 +262,7 @@
     },
     {
       "id": 4,
-      "title": "HTTP Request Latency (p99)",
+      "title": "HTTP Request Latency (p50 / p95 / p99)",
       "description": "Latency of POST /api/chat, p50 / p95 / p99. One request is a full agent turn: 3 tool calls plus the final answer = 4 LLM round trips x 500 ms mock latency, so a healthy turn is about 2 s (estimate from the code, calibrate on your VM). Baseline under load: p50 stays near 2 s while p95/p99 stretch to several seconds as Full GC pauses and the synchronized budget lock stall in-flight requests. The k6 thresholds are p95 < 3 s and every request under 5 s. After the fix all three lines should fall back to about 2 s.",
       "type": "timeseries",
       "gridPos": { "x": 8, "y": 8, "w": 8, "h": 7 },
@@ -292,6 +292,18 @@
             "matcher": { "id": "byName", "options": "p50" },
             "properties": [
               { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "p95" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "p99" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }
             ]
           }
         ]
