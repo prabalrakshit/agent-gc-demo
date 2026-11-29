@@ -137,41 +137,65 @@
     {
       "id": 2,
       "title": "GC Pause Duration (rate)",
-      "description": "BAD mode: spikes every 30-90s as G1 triggers mixed/Full GC. Each spike is a stop-the-world pause — ALL threads frozen. GOOD mode: near-zero (ZGC concurrent).",
+      "description": "Seconds of stop-the-world pause per second of wall time, stacked by cause, so the top of the stack is the fraction of time the JVM is frozen (0.15 = 15%). Red = Full GC (G1 Compaction Pause): the leak signal. Green = normal young-gen evacuation. Orange = GC forced by a humongous allocation (objects >= 512 KB, e.g. ~1 MB request bodies). Purple = metadata threshold (class loading, usually a startup blip). After the fix the red band should disappear.",
       "type": "timeseries",
       "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
-          "color": { "mode": "fixed", "fixedColor": "red" },
+          "color": { "mode": "palette-classic" },
           "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 20,
-            "gradientMode": "opacity",
+            "lineWidth": 1,
+            "fillOpacity": 40,
+            "gradientMode": "none",
             "showPoints": "never",
-            "spanNulls": true
+            "spanNulls": true,
+            "stacking": { "mode": "normal", "group": "A" }
           },
           "unit": "s",
           "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 0.1 },
-              { "color": "red", "value": 0.5 }
+              { "color": "green", "value": null }
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Compaction.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Evacuation.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Humongous.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Metadata.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }
+            ]
+          }
+        ]
       },
       "options": {
-        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull", "max"] },
         "tooltip": { "mode": "multi", "sort": "none" }
       },
       "targets": [
         {
           "expr": "rate(jvm_gc_pause_seconds_sum{job=\"agent-gc-demo\"}[30s])",
-          "legendFormat": "GC Pause Rate ({{action}} {{cause}})",
+          "legendFormat": "{{action}}: {{cause}}",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -180,7 +204,7 @@
     {
       "id": 3,
       "title": "GC Pause Count (rate)",
-      "description": "Number of GC events per second. BAD: frequent Full GC events. GOOD: only young gen collections at very low rate.",
+      "description": "GC pauses per second, by cause (same colours as the pause-duration panel: red = Full GC / G1 Compaction Pause, green = young evacuation, orange = humongous allocation, purple = metadata threshold). Baseline under load: a red line around 1 per second means back-to-back Full GCs, i.e. the heap has no headroom. Young evacuations are normal and often frequent. After the fix the red line should drop to zero.",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 8, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -196,16 +220,41 @@
           "unit": "ops",
           "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Compaction.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Evacuation.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Humongous.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*Metadata.*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }
+            ]
+          }
+        ]
       },
       "options": {
-        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull", "max"] },
         "tooltip": { "mode": "multi", "sort": "none" }
       },
       "targets": [
         {
           "expr": "rate(jvm_gc_pause_seconds_count{job=\"agent-gc-demo\"}[30s])",
-          "legendFormat": "GC Events/s ({{action}} {{cause}})",
+          "legendFormat": "{{action}}: {{cause}}",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -214,7 +263,7 @@
     {
       "id": 4,
       "title": "HTTP Request Latency (p99)",
-      "description": "BAD: p99 climbs from ~600ms to 5000-28000ms as GC pauses block HTTP threads. GOOD: stable ~600ms (WireMock delay). Jump in p99 = GC cascade started.",
+      "description": "Latency of POST /api/chat, p50 / p95 / p99. One request is a full agent turn: 3 tool calls plus the final answer = 4 LLM round trips x 500 ms mock latency, so a healthy turn is about 2 s (estimate from the code, calibrate on your VM). Baseline under load: p50 stays near 2 s while p95/p99 stretch to several seconds as Full GC pauses and the synchronized budget lock stall in-flight requests. The k6 thresholds are p95 < 3 s and every request under 5 s. After the fix all three lines should fall back to about 2 s.",
       "type": "timeseries",
       "gridPos": { "x": 8, "y": 8, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -253,19 +302,19 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\"}[30s]))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\", uri=\"/api/chat\"}[30s])))",
           "legendFormat": "p99",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         },
         {
-          "expr": "histogram_quantile(0.95, rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\"}[30s]))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\", uri=\"/api/chat\"}[30s])))",
           "legendFormat": "p95",
           "refId": "B",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         },
         {
-          "expr": "histogram_quantile(0.50, rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\"}[30s]))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\", uri=\"/api/chat\"}[30s])))",
           "legendFormat": "p50",
           "refId": "C",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
@@ -275,7 +324,7 @@
     {
       "id": 5,
       "title": "HTTP Request Rate",
-      "description": "Requests per second. DROP in request rate = GC cascade has started (threads blocked, timeouts, retries).",
+      "description": "Completed requests per second, per endpoint and status. /api/chat is the agent; /actuator/prometheus is Prometheus scraping every 2 s (about 0.5/s, ignore it). With a fixed number of k6 VUs the rate is roughly VUs / turn time, so about 20 / 2.1 s = ~9 req/s when healthy (estimate). A drop means each turn is taking longer, i.e. the stalls are throttling the closed-loop load. It recovers after the fix.",
       "type": "timeseries",
       "gridPos": { "x": 16, "y": 8, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -300,7 +349,7 @@
       "targets": [
         {
           "expr": "rate(http_server_requests_seconds_count{job=\"agent-gc-demo\"}[30s])",
-          "legendFormat": "{{uri}} {{method}}",
+          "legendFormat": "{{method}} {{uri}} ({{status}})",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -309,7 +358,7 @@
     {
       "id": 6,
       "title": "HTTP Error Rate (5xx)",
-      "description": "Errors spike when GC pause exceeds HTTP timeout threshold. BAD: errors start ~90s in. GOOD: zero errors.",
+      "description": "Responses with status 5xx per second. The controller returns 500 only when the agent call throws (an OutOfMemoryError, or an LLM read timeout of 120 s), so on the default baseline this stays empty: the failure shape is 'slow but 200', not errors. 'No data' here means no 5xx series exists, which is good, not a broken panel. Errors appear only if you push the heap harder (smaller -Xmx, bigger toolResultKb, longer-lived sessions).",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 15, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -341,7 +390,7 @@
       "targets": [
         {
           "expr": "rate(http_server_requests_seconds_count{job=\"agent-gc-demo\", status=~\"5..\"}[30s])",
-          "legendFormat": "5xx errors/s ({{uri}})",
+          "legendFormat": "{{status}} {{uri}}",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -350,7 +399,7 @@
     {
       "id": 7,
       "title": "JVM Live Threads",
-      "description": "Watch thread count climb in BAD mode as requests queue behind GC pauses. Thread pool exhaustion follows.",
+      "description": "Platform JVM threads (request threads are platform threads unless virtual threads are enabled). With 20 k6 VUs the Tomcat pool only needs about 20 request threads, so Live Threads stays far below the 200-thread cap and will not climb dramatically. It grows toward the cap only with many more VUs or a smaller pool (TOMCAT_MAX_THREADS). The BLOCKED line is the one to watch: it counts threads waiting for a monitor, which is how the synchronized token budget shows up in baseline. It should drop to about 0 after the fix (ATOMIC budget).",
       "type": "timeseries",
       "gridPos": { "x": 8, "y": 15, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -381,13 +430,13 @@
         },
         {
           "expr": "jvm_threads_daemon_threads{job=\"agent-gc-demo\"}",
-          "legendFormat": "Daemon Threads",
+          "legendFormat": "Daemon (of live)",
           "refId": "B",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         },
         {
           "expr": "jvm_threads_states_threads{job=\"agent-gc-demo\", state=\"blocked\"}",
-          "legendFormat": "BLOCKED Threads",
+          "legendFormat": "BLOCKED (waiting on a monitor)",
           "refId": "C",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -396,7 +445,7 @@
     {
       "id": 8,
       "title": "JVM Non-Heap Memory",
-      "description": "Metaspace and code cache. Should be stable — watch for Metaspace leaks in long-running bad mode sessions.",
+      "description": "Memory outside the heap: Metaspace (class metadata), code cache and compressed class space. It should be flat after warm-up in both phases. It is here as a control: it shows the problem is in the heap, not in class loading. Only a Metaspace line that keeps rising would be a different leak.",
       "type": "timeseries",
       "gridPos": { "x": 16, "y": 15, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -421,7 +470,7 @@
       "targets": [
         {
           "expr": "jvm_memory_used_bytes{area=\"nonheap\", job=\"agent-gc-demo\"}",
-          "legendFormat": "Non-heap Used ({{id}})",
+          "legendFormat": "{{id}}",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -430,7 +479,7 @@
     {
       "id": 9,
       "title": "Current Heap Used",
-      "description": "Current heap usage. Red = dangerous (>90% of max).",
+      "description": "Total heap in use right now (all G1 pools summed) against the 512 MB cap. Yellow above 300 MB, red above 460 MB (about 90%). It is a snapshot, so it jumps up and down with the GC sawtooth; use the 'Live after GC' line in the heap panel for the real floor.",
       "type": "stat",
       "gridPos": { "x": 0, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -476,7 +525,7 @@
     {
       "id": 10,
       "title": "p99 Latency",
-      "description": "99th percentile request latency. Red = GC cascade in progress.",
+      "description": "p99 latency of POST /api/chat over the last 30 s. Healthy is about 2 s (4 LLM round trips x 500 ms). Yellow above 1 s and red above 5 s, so with this workload it starts out yellow; red means turns are stalling on GC pauses or the budget lock.",
       "type": "stat",
       "gridPos": { "x": 4, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -512,8 +561,8 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\"}[30s]))",
-          "legendFormat": "p99 Latency",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{job=\"agent-gc-demo\", uri=\"/api/chat\"}[30s])))",
+          "legendFormat": "p99 /api/chat",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
@@ -522,7 +571,7 @@
     {
       "id": 11,
       "title": "GC Pause (last 30s)",
-      "description": "Total GC pause time in last 30s. Anything >0.1s is impacting latency.",
+      "description": "Stop-the-world pause time accumulated per 30 s window (rate of pause seconds x 30, all GC causes summed). Divide by 30 for the paused fraction. In the baseline run we measured about 15% of wall time paused, i.e. roughly 4-5 s per 30 s. Yellow above 0.05 s, red above 0.5 s. After the fix it should be near zero.",
       "type": "stat",
       "gridPos": { "x": 8, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -558,7 +607,7 @@
       },
       "targets": [
         {
-          "expr": "rate(jvm_gc_pause_seconds_sum{job=\"agent-gc-demo\"}[30s]) * 30",
+          "expr": "sum(rate(jvm_gc_pause_seconds_sum{job=\"agent-gc-demo\"}[30s])) * 30",
           "legendFormat": "GC Pause 30s",
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
@@ -568,7 +617,7 @@
     {
       "id": 12,
       "title": "Error Rate",
-      "description": "HTTP 5xx errors per second. Nonzero = GC cascade causing timeouts.",
+      "description": "HTTP 5xx per second, all endpoints. Shows OK when there is no 5xx series (the normal baseline outcome here: slow but 200). Red means the agent call threw, e.g. an OutOfMemoryError or an LLM read timeout.",
       "type": "stat",
       "gridPos": { "x": 12, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -615,7 +664,7 @@
     {
       "id": 13,
       "title": "Live Threads (now)",
-      "description": "Current live thread count. Spike = threads queuing behind GC pause or lock.",
+      "description": "Current live platform threads. With 20 VUs expect a modest number, well under the 200-thread Tomcat cap, so the yellow (100) and red (180) thresholds only trip with a much heavier load or a smaller pool.",
       "type": "stat",
       "gridPos": { "x": 16, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -661,7 +710,7 @@
     {
       "id": 14,
       "title": "Uptime",
-      "description": "JVM uptime in seconds.",
+      "description": "Time since the JVM started. Use it to line the Grafana timeline up with timestamps in gc-logs/gc-g1.log (the second bracketed field is the same uptime), and to spot an unexpected restart (e.g. after an OutOfMemoryError).",
       "type": "stat",
       "gridPos": { "x": 20, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
