@@ -8,15 +8,16 @@
 #   - Heap allocation (where objects are created)
 #   - Lock contention (which locks are hot)
 #
-# On macOS: Works without root. Uses JVMTI for sampling.
-# On Linux: Requires perf_event_paranoid <= 1 OR root OR cap_perfmon capability.
+# Linux: the wall, lock and alloc modes used by this demo work without special settings. Only
+# CPU mode (-e cpu) needs perf_events: perf_event_paranoid <= 1, root, or cap_perfmon:
 #   sudo sysctl kernel.perf_event_paranoid=1
+# The profiler must run as the same user as the JVM (or root).
 #
 # Usage after installation:
 #   ./profiler/asprof --version
 #   ./scripts/profile-wall.sh 60   # 60-second wall-clock profile
-#   ./scripts/profile-alloc.sh 60  # 60-second allocation profile
 #   ./scripts/profile-lock.sh 60   # 60-second lock contention profile
+#   ./profiler/asprof -d 60 -e alloc -f flamegraphs/alloc.html $(jps -l | grep agent-gc-demo | cut -d' ' -f1)
 
 set -euo pipefail
 

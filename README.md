@@ -158,7 +158,7 @@ What traces cannot show: the server span is much longer than the sum of its chil
 ./profiler/asprof -d 60 -e alloc -f flamegraphs/alloc.html $(jps -l | grep agent-gc-demo | cut -d' ' -f1)
 ```
 
-At 20 VUs the lock band is thin: the budget monitor is held 5 ms four times per turn, about 19% utilisation. See [Variants](#variants) to make it dominant. Allocation shows JSON serialisation and array copying proportional to history size.
+At 20 VUs the lock band is thin: the budget monitor is held 5 ms once per turn, so at about 9 req/s it is busy only ~5% of the time (estimate). Raise `budgetHoldMillis` before profiling to make it visible; see [Variants](#variants). Search the lock flamegraph for `SynchronizedTokenBudget`. Allocation shows JSON serialisation and array copying proportional to history size.
 
 ### Act 4: apply the fix, live
 
@@ -182,7 +182,7 @@ Caveats to state honestly: a window of 6 messages is roughly one turn, because t
 
 | Goal | How |
 |---|---|
-| Lock contention dominates | `budgetHoldMillis` = 50, window mode with a TTL so the heap stays healthy |
+| Lock contention dominates | `budgetHoldMillis` = 50 (about 45% utilisation at 9 req/s; 100 saturates the lock), window mode with a TTL so the heap stays healthy |
 | Request-thread starvation | `TOMCAT_MAX_THREADS=30 ./scripts/run-bad.sh`, then `VUS=60 k6 run ...` |
 | Compact strings vs UTF-16 | `unicodeContent` = true doubles retained memory per character |
 | ZGC epilogue | `GC=zgc ./scripts/run-bad.sh` with the baseline config. It will still stall and OOM, which is the point; check that `jvm_gc_pause_seconds` is populated under ZGC |

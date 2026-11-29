@@ -1,28 +1,36 @@
 #!/usr/bin/env bash
 # profile-wall.sh — Wall-clock flamegraph using async-profiler.
 #
-# Wall-clock profiling samples EVERY thread at regular intervals, including:
-#   - RUNNABLE threads (actually executing on CPU)
-#   - BLOCKED threads (waiting for a monitor/lock)
-#   - WAITING threads (parked, e.g., in thread pool queue)
-#   - TIMED_WAITING threads (sleeping, in timeout waits)
+# Wall-clock profiling samples threads at regular intervals whatever state they are in:
+#   - RUNNABLE      (executing, or in a socket read)
+#   - BLOCKED       (waiting to enter a monitor)
+#   - WAITING       (parked, e.g. an idle thread-pool worker)
+#   - TIMED_WAITING (sleeping)
+# CPU profiling (-e cpu) only shows threads on a CPU, so it misses time spent waiting.
 #
-# This is the MOST USEFUL profile for diagnosing:
-#   - Thread starvation (wide BLOCKED bands)
-#   - Lock contention (stacks ending in BadTokenBudgetManager.consume())
-#   - GC impact (GC threads visible as wide sawtooth patterns)
+# What to expect for this demo:
+#   - Most request-thread time is spent waiting for the mock LLM (4 round trips x ~500 ms per
+#     turn), as socket reads under the HTTP client frames. That is true in BOTH the baseline
+#     and the tuned phase, so it is not a before/after signal. It is the honest picture of an
+#     agent: the threads are mostly waiting.
+#   - Baseline: SynchronizedTokenBudget.consume shows the holder in Thread.sleep and waiters in
+#     monitor-enter frames. With the default budgetHoldMillis (5 ms, once per turn) this is a
+#     sliver; raise the hold time (see profile-lock.sh) to make it visible.
+#   - Tuned: the SynchronizedTokenBudget frames are gone (AtomicTokenBudget uses LongAdder).
+#   - Idle Tomcat workers parked in the pool queue appear as a wide band of their own. Ignore it.
 #
-# CONTRAST with CPU-only profiling (asprof -e cpu):
-#   CPU profiling only shows RUNNABLE threads on CPU.
-#   It MISSES blocked threads — exactly what we need to see in the demo.
-#   Use CPU profiling AFTER diagnosing contention, to find hot code paths.
+# GC pauses are NOT well represented here. Use the GC log and Grafana for GC. For GC threads in
+# a profile use CPU mode: ./profiler/asprof -e cpu --threads ... (needs perf_event_paranoid<=1).
+#
+# For allocation (who creates the garbage) and retention (who holds it) use the alloc profile
+# and a heap dump; see the README, Act 3.
 #
 # Usage:
 #   ./scripts/profile-wall.sh          # 60 seconds (default)
 #   ./scripts/profile-wall.sh 120      # 120 seconds
 #
-# TIP: Start the k6 load test BEFORE running this script, then run this
-# in parallel. Profile during the GC cascade for the most dramatic flamegraph.
+# Start the k6 load test BEFORE running this script. Profile during the degraded phase.
+# Output: flamegraphs/wall-<timestamp>.html. Rename it afterwards (e.g. wall-baseline.html).
 
 set -euo pipefail
 
@@ -48,53 +56,34 @@ fi
 OUTPUT="flamegraphs/wall-$(date +%Y%m%d-%H%M%S).html"
 mkdir -p flamegraphs
 
-echo "╔═══════════════════════════════════════════════════════════╗"
-echo "║  Wall-Clock Flamegraph                                   ║"
-echo "╠═══════════════════════════════════════════════════════════╣"
-echo "║  PID:      $PID"
-echo "║  Duration: ${DURATION}s"
-echo "║  Output:   $OUTPUT"
-echo "╠═══════════════════════════════════════════════════════════╣"
-echo "║  Make sure k6 load test is running in another terminal!  ║"
-echo "╚═══════════════════════════════════════════════════════════╝"
+echo "=== Wall-clock flamegraph ==="
+echo "  PID:      $PID"
+echo "  Duration: ${DURATION}s"
+echo "  Output:   $OUTPUT"
 echo ""
-echo "Profiling... (press Ctrl+C to abort)"
+echo "  Make sure the k6 load test is running in another terminal."
+echo "Profiling... (Ctrl+C to abort)"
 
+# -e wall: sample all threads regardless of state. Not combined with --alloc: a single-event
+# profile keeps the flamegraph meaningful (use the separate alloc profile for allocation).
 "$PROFILER" \
   -d "$DURATION" \
   -e wall \
-  --alloc 512k \
   -f "$OUTPUT" \
   "$PID"
 
 echo ""
-echo "═══════════════════════════════════════════════════════════"
-echo "  Flamegraph saved: $OUTPUT"
-echo "═══════════════════════════════════════════════════════════"
+echo "Flamegraph saved: $OUTPUT"
 echo ""
-echo "HOW TO READ THE WALL-CLOCK FLAMEGRAPH:"
-echo ""
-echo "  1. WIDE, FLAT ORANGE/RED BAND LABELED 'BLOCKED':"
-echo "     → Thread starvation. Width = total blocked time."
-echo "     → Hover: look for BadTokenBudgetManager.consume() in the stack."
-echo "     → BAD mode: this band will be VERY wide (many threads waiting)."
-echo "     → GOOD mode: this band will be absent or a thin sliver."
-echo ""
-echo "  2. STACKS FROM 'ForkJoinPool' OR 'tomcat-thread' ROOT:"
-echo "     → Normal request handling."
-echo "     → If they end in BLOCKED state: lock contention or GC pause."
-echo ""
-echo "  3. VM THREAD FRAMES ('G1 concurrent mark', 'VM Thread'):"
-echo "     → GC work happening. Wide = GC running for a long time."
-echo "     → In BAD mode with Full GC: ALL other threads show BLOCKED"
-echo "       while VM Thread frames are wide."
-echo ""
-echo "  4. 'sun.misc.Unsafe.park' → 'AbstractQueuedSynchronizer':"
-echo "     → Threads parked waiting for a lock (distinct from GC safepoint)."
-echo "     → Look for the lock class name higher up in the stack."
+echo "HOW TO READ IT"
+echo "  1. http-nio-8080-exec-N stacks: request handling. Most of their width is socket reads"
+echo "     waiting for the LLM (the mock's 500 ms latency). That is expected in both phases."
+echo "  2. Ctrl+F: SynchronizedTokenBudget. Baseline: a Thread.sleep frame (the holder) plus"
+echo "     monitor-enter frames (the waiters). Tuned: no match."
+echo "  3. Parked pool workers (Unsafe.park / LockSupport.park under the Tomcat worker loop)"
+echo "     are idle threads, not a problem."
 echo ""
 
-# Try to open in browser (macOS / Linux with xdg-open)
 if command -v open &>/dev/null; then
   open "$OUTPUT"
 elif command -v xdg-open &>/dev/null; then

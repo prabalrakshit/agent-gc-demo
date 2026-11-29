@@ -263,7 +263,7 @@
     {
       "id": 4,
       "title": "HTTP Request Latency (p50 / p95 / p99)",
-      "description": "Latency of POST /api/chat, p50 / p95 / p99. One request is a full agent turn: 3 tool calls plus the final answer = 4 LLM round trips x 500 ms mock latency, so a healthy turn is about 2 s (estimate from the code, calibrate on your VM). Baseline under load: p50 stays near 2 s while p95/p99 stretch to several seconds as Full GC pauses and the synchronized budget lock stall in-flight requests. The k6 thresholds are p95 < 3 s and every request under 5 s. After the fix all three lines should fall back to about 2 s.",
+      "description": "Latency of POST /api/chat, p50 / p95 / p99. One request is a full agent turn: 3 tool calls plus the final answer = 4 LLM round trips x 500 ms mock latency, so a healthy turn is about 2 s (estimate from the code, calibrate on your VM). Baseline under load: p50 stays near 2 s while p95/p99 stretch to several seconds as back-to-back Full GC pauses stall in-flight requests (the synchronized budget lock adds little at the default 5 ms hold). The k6 thresholds are p95 < 3 s and every request under 5 s. After the fix all three lines should fall back to about 2 s.",
       "type": "timeseries",
       "gridPos": { "x": 8, "y": 8, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -431,7 +431,7 @@
     {
       "id": 7,
       "title": "JVM Live Threads",
-      "description": "Platform JVM threads (request threads are platform threads unless virtual threads are enabled). With 20 k6 VUs the Tomcat pool only needs about 20 request threads, so Live Threads stays far below the 200-thread cap and will not climb dramatically. It grows toward the cap only with many more VUs or a smaller pool (TOMCAT_MAX_THREADS). The BLOCKED line is the one to watch: it counts threads waiting for a monitor, which is how the synchronized token budget shows up in baseline. It should drop to about 0 after the fix (ATOMIC budget).",
+      "description": "Platform JVM threads (request threads are platform threads unless virtual threads are enabled). With 20 k6 VUs the Tomcat pool only needs about 20 request threads, so Live Threads stays far below the 200-thread cap and will not climb dramatically. It grows toward the cap only with many more VUs or a smaller pool (TOMCAT_MAX_THREADS). The BLOCKED line counts threads waiting for a monitor. With the default 5 ms budgetHoldMillis the synchronized token budget is busy only ~5% of the time, so expect BLOCKED near 0 in both phases. Raise budgetHoldMillis (e.g. 50) to see it rise in baseline and fall back after the fix (ATOMIC budget).",
       "type": "timeseries",
       "gridPos": { "x": 8, "y": 15, "w": 8, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
@@ -557,7 +557,7 @@
     {
       "id": 10,
       "title": "p99 Latency",
-      "description": "p99 latency of POST /api/chat over the last 30 s. Healthy is about 2 s (4 LLM round trips x 500 ms). Yellow above 1 s and red above 5 s, so with this workload it starts out yellow; red means turns are stalling on GC pauses or the budget lock.",
+      "description": "p99 latency of POST /api/chat over the last 30 s. Healthy is about 2 s (4 LLM round trips x 500 ms). Yellow above 1 s and red above 5 s, so with this workload it starts out yellow; red means turns are stalling, mostly on GC pauses.",
       "type": "stat",
       "gridPos": { "x": 4, "y": 22, "w": 4, "h": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },

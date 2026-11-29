@@ -1,33 +1,42 @@
 #!/usr/bin/env bash
 # profile-lock.sh — Lock contention flamegraph using async-profiler.
 #
-# Lock profiling records events when threads BLOCK on a Java monitor (synchronized).
-# The frame width represents total time threads spent waiting for each lock.
+# Lock profiling (-e lock) records the time threads spend WAITING to enter a contended Java
+# monitor (synchronized) or to acquire a j.u.c lock. Frame width = total wait time of the
+# threads that were blocked. The thread HOLDING the lock is not shown.
 #
-# For the Spring AI demo, the lock flamegraph reveals:
+# In this demo the contended lock is the token budget:
 #
-#   BAD mode:
-#     BadTokenBudgetManager.consume() will appear as a WIDE frame.
-#     - Width ∝ (thread_count × sleep_duration_in_lock)
-#     - With 20 threads and 5ms sleep: 19 threads × 5ms = 95ms of wait time/turn
-#     - Under 3 minutes of load: total lock wait time = many seconds
-#     - This is the "lock convoy" antipattern — threads queue like cars at a toll booth
+#   Baseline (budget-mode SYNCHRONIZED):
+#     TokenBudgetService.consume -> SynchronizedTokenBudget.consume   (a synchronized method)
+#     It is called once per /api/chat turn, after the LLM call, and holds the monitor for
+#     budgetHoldMillis (default 5 ms, see GET /api/settings) to stand in for an audit write or
+#     quota lookup. Every request thread queues behind it.
 #
-#   GOOD mode:
-#     GoodTokenBudgetManager.consume() will be ABSENT.
-#     - AtomicLong.addAndGet() uses a CAS instruction, not a monitor
-#     - async-profiler's lock event (Java Monitor Entered) is never triggered
-#     - The entire BadTokenBudgetManager contribution disappears from the flamegraph
+#   Tuned (budget-mode ATOMIC):
+#     TokenBudgetService.consume -> AtomicTokenBudget.consume -> LongAdder.add
+#     There is no monitor, so SynchronizedTokenBudget.consume disappears from this profile.
 #
-# Real-world analogues for the synchronized pattern:
-#   - Rate limiters backed by synchronized HashMap<sessionId, count>
-#   - Audit loggers that write to a synchronized ArrayList
-#   - Caches using synchronized blocks for cache-miss loading (vs. ConcurrentHashMap.computeIfAbsent)
-#   - Connection pools with synchronized pool management
+# HOW WIDE WILL IT BE? Lock utilisation is roughly (requests/s) x (hold time). At 20 VUs the app
+# serves about 9 req/s, so a 5 ms hold keeps the monitor busy only ~5% of the time. Waits are
+# rare and short, and the frame will be THIN. To make the convoy visible, raise the hold time
+# before profiling:
+#
+#   curl -X PUT localhost:8080/api/settings -H 'Content-Type: application/json' \
+#        -d '{"budgetHoldMillis":50}'        # ~45% utilisation; 100 would saturate the lock
+#
+# Real-world analogues for this pattern:
+#   - Rate limiters or quota trackers behind a synchronized map
+#   - Audit loggers writing under a lock
+#   - Caches that load on a miss inside a synchronized block (vs ConcurrentHashMap.computeIfAbsent)
+#   - Hand-rolled connection pools
 #
 # Usage:
 #   ./scripts/profile-lock.sh          # 60 seconds (default)
 #   ./scripts/profile-lock.sh 120      # 120 seconds
+#
+# Output: flamegraphs/lock-<timestamp>.html. Rename it afterwards (e.g. lock-baseline.html) so a
+# before/after pair is easy to tell apart.
 
 set -euo pipefail
 
@@ -50,20 +59,17 @@ fi
 OUTPUT="flamegraphs/lock-$(date +%Y%m%d-%H%M%S).html"
 mkdir -p flamegraphs
 
-echo "╔═══════════════════════════════════════════════════════════╗"
-echo "║  Lock Contention Flamegraph                              ║"
-echo "╠═══════════════════════════════════════════════════════════╣"
-echo "║  PID:      $PID"
-echo "║  Duration: ${DURATION}s"
-echo "║  Output:   $OUTPUT"
-echo "╠═══════════════════════════════════════════════════════════╣"
-echo "║  TIP: Compare bad mode vs good mode flamegraphs!         ║"
-echo "║  BAD:  BadTokenBudgetManager.consume() = WIDE frame      ║"
-echo "║  GOOD: GoodTokenBudgetManager — absent (no lock)         ║"
-echo "╚═══════════════════════════════════════════════════════════╝"
+echo "=== Lock contention flamegraph ==="
+echo "  PID:      $PID"
+echo "  Duration: ${DURATION}s"
+echo "  Output:   $OUTPUT"
+echo ""
+echo "  Make sure the k6 load test is running in another terminal."
+echo "  Baseline: SynchronizedTokenBudget.consume appears (wide only if budgetHoldMillis is raised)"
+echo "  Tuned:    SynchronizedTokenBudget.consume is absent (AtomicTokenBudget uses LongAdder)"
 echo ""
 
-# -e lock: record Java Monitor Entered events (threads blocking on synchronized)
+# -e lock: record contended monitor enters (threads blocking on synchronized) and lock parks
 "$PROFILER" \
   -d "$DURATION" \
   -e lock \
@@ -71,30 +77,17 @@ echo ""
   "$PID"
 
 echo ""
-echo "═══════════════════════════════════════════════════════════"
-echo "  Flamegraph saved: $OUTPUT"
-echo "═══════════════════════════════════════════════════════════"
+echo "Flamegraph saved: $OUTPUT"
 echo ""
-echo "HOW TO READ THE LOCK CONTENTION FLAMEGRAPH:"
+echo "HOW TO READ IT"
+echo "  Frame width = total time threads spent WAITING for that lock (not the time it was held)."
+echo "  Open the HTML and press Ctrl+F, search for: SynchronizedTokenBudget"
+echo "  The matched percentage is the share of all lock-wait time spent in the budget monitor."
 echo ""
-echo "  Frame width = total time threads spent WAITING for that lock."
-echo "  (NOT the time the lock was held — only the wait time of OTHER threads)"
-echo ""
-echo "  In BAD mode, look for:"
-echo "    BadTokenBudgetManager.consume()"
-echo "    → This will be WIDE — all 20 VU threads queuing for this one lock"
-echo "    → The stack above it shows which threads are waiting"
-echo "    → The stack below shows who holds the lock"
-echo ""
-echo "  In GOOD mode:"
-echo "    GoodTokenBudgetManager — ABSENT from this flamegraph"
-echo "    → AtomicLong.addAndGet() is not a monitor — never appears here"
-echo "    → Any remaining lock frames are from framework code (acceptable)"
-echo ""
-echo "  Other common lock hot spots you may see:"
-echo "    - java.util.logging (SLF4J/Logback buffer under high log rate)"
-echo "    - sun.nio.ch.ServerSocketChannelImpl (acceptable under load)"
-echo "    - java.util.concurrent.locks.ReentrantLock (if pool is bounded)"
+echo "  Baseline: the stack reads, from the bottom,"
+echo "    http-nio-8080-exec-N -> AgentController -> AgentService.chat"
+echo "      -> TokenBudgetService.consume -> SynchronizedTokenBudget.consume"
+echo "  Tuned: that branch is gone. Any lock frames left come from framework code and are expected."
 echo ""
 
 if command -v open &>/dev/null; then
